@@ -55,6 +55,13 @@ make_path($run_dir);
 
 my $cacheTTL = 1200; # 20 minutes
 
+# Snapshots created more than this many seconds after the current time were
+# taken while the clock was set ahead. They are left alone, but they don't
+# count as the newest snapshot or towards the number of snapshots to keep.
+# The margin is there for received snapshots, which keep the creation time
+# of the source, whose clock may be a little ahead.
+my $futuretolerance = 300;
+
 if ($args{'force-prune'}) {
 	warn "WARN: --force-prune argument is deprecated and its behavior is now standard";
 }
@@ -242,13 +249,19 @@ sub monitor_snapshots {
 			if (defined $snapsbytype{$path}{$type}{'newest'}) {
 				$elapsed = $snapsbytype{$path}{$type}{'newest'};
 			}
+			if (defined $snapsbytype{$path}{$type}{'numfuture'} && $warn > 0 && $crit > 0) {
+				if (! $config{$section}{'monitor_dont_warn'} && ($errlevel < 2) ) { $errlevel = 1; }
+				push @msgs, "WARN: $path has $snapsbytype{$path}{$type}{'numfuture'} $type snapshot(s) dated in the future (newest: $snapsbytype{$path}{$type}{'newestfuture'})";
+			}
 			my $dispelapsed = displaytime($elapsed);
 			my $dispwarn = displaytime($warn);
 			my $dispcrit = displaytime($crit);
 			if ( $elapsed > $crit || $elapsed == -1) {
 				if ($crit > 0) {
 					if (! $config{$section}{'monitor_dont_crit'}) { $errlevel = 2; }
-					if ($elapsed == -1) {
+					if ($elapsed == -1 && defined $snapsbytype{$path}{$type}{'numfuture'}) {
+						push @msgs, "CRIT: $path has no $type snapshots except ones dated in the future!";
+					} elsif ($elapsed == -1) {
 						push @msgs, "CRIT: $path has no $type snapshots at all!";
 					} else {
 						push @msgs, "CRIT: $path newest $type snapshot is $dispelapsed old (should be < $dispcrit)";
@@ -379,6 +392,11 @@ sub prune_snapshots {
 
 				# how many total snaps of this type do we currently have?
 				my $numsnapsthistype = scalar (@sorted);
+				# snapshots dated in the future are never pruned here, and
+				# must not stand in for the ones we are asked to keep
+				if (defined $snapsbytype{$path}{$type}{'numfuture'}) {
+					$numsnapsthistype -= $snapsbytype{$path}{$type}{'numfuture'};
+				}
 
 				my @prunesnaps;
 				foreach my $snap( @sorted ){
@@ -495,6 +513,9 @@ sub take_snapshots {
 					$newestage = $snapsbytype{$path}{$type}{'newest'};
 				} else{
 					$newestage = 9999999999999999;
+				}
+				if (defined $snapsbytype{$path}{$type}{'numfuture'}) {
+					warn "WARN: ignoring $snapsbytype{$path}{$type}{'numfuture'} $type snapshot(s) of $path dated in the future (newest: $snapsbytype{$path}{$type}{'newestfuture'})\n";
 				}
 
 				# for use with localtime: @preferredtime will be most recent preferred snapshot time in ($sec,$min,$hour,$mon-1,$year) format
@@ -795,8 +816,15 @@ sub blabber {
 				print "          $snapsbytype{$path}{$type}{'numsnaps'} $type\n";
 				print "              desired: $config{$section}{$type}\n";
 				print "              newest: ";
-				my $newest = sprintf("%.1f",($snapsbytype{$path}{$type}{'newest'} / 60 / 60));
-				print "$newest hours old, named $snapsbytype{$path}{$type}{'newestname'}\n";
+				if (defined $snapsbytype{$path}{$type}{'newest'}) {
+					my $newest = sprintf("%.1f",($snapsbytype{$path}{$type}{'newest'} / 60 / 60));
+					print "$newest hours old, named $snapsbytype{$path}{$type}{'newestname'}\n";
+				} else {
+					print "none\n";
+				}
+				if (defined $snapsbytype{$path}{$type}{'numfuture'}) {
+					print "              dated in the future: $snapsbytype{$path}{$type}{'numfuture'}\n";
+				}
 			}
 		}
 		print "\n\n";
@@ -813,6 +841,7 @@ sub blabber {
 sub getsnapsbytype {
 
 	my ($config, $snaps) = @_;
+	my $now = time();
 	my %snapsbytype;
 
 	# iterate through each module section - each section is a single ZFS path
@@ -829,14 +858,29 @@ sub getsnapsbytype {
 		foreach my $type (keys %rawsnaps) {
 			$snapsbytype{$path}{$type}{'numsnaps'} = scalar (keys %{ $rawsnaps{$type} });
 			my @sortedsnaps;
+			my @futuresnaps;
 			foreach my $name (
 				sort { $rawsnaps{$type}{$a} <=> $rawsnaps{$type}{$b} } keys %{ $rawsnaps{$type} }
 				) {
 				push @sortedsnaps, $name;
-				$snapsbytype{$path}{$type}{'newest'} = (time-$snaps{$path}{$name}{'ctime'});
+				# a snapshot taken while the clock was set ahead must not count
+				# as the newest one, or no new snapshots of this type are taken
+				# until real time catches up with it
+				if ($snaps{$path}{$name}{'ctime'} > $now + $futuretolerance) {
+					push @futuresnaps, $name;
+					next;
+				}
+				# within the tolerance, count it as just taken
+				my $age = $now - $snaps{$path}{$name}{'ctime'};
+				if ($age < 0) { $age = 0; }
+				$snapsbytype{$path}{$type}{'newest'} = $age;
 				$snapsbytype{$path}{$type}{'newestname'} = $name;
 			}
 			$snapsbytype{$path}{$type}{'sorted'} = join ('|',@sortedsnaps);
+			if (@futuresnaps) {
+				$snapsbytype{$path}{$type}{'numfuture'} = scalar (@futuresnaps);
+				$snapsbytype{$path}{$type}{'newestfuture'} = $futuresnaps[-1];
+			}
 		}
 	}
 
@@ -896,7 +940,8 @@ sub getsnaps {
 
 	my ($dev, $ino, $mode, $nlink, $uid, $gid, $rdev, $size, $atime, $mtime, $ctime, $blksize, $blocks) = stat($cache);
 
-	if ( $forcecacheupdate || ! -f $cache || (time() - $mtime) > $cacheTTL ) {
+	# a cache file written while the clock was set ahead counts as expired
+	if ( $forcecacheupdate || ! -f $cache || (time() - $mtime) > $cacheTTL || $mtime > time() ) {
 		if (checklock('sanoid_cacheupdate')) {
 			writelock('sanoid_cacheupdate');
 			if ($args{'verbose'}) {
@@ -995,7 +1040,7 @@ sub init {
 	if (!$args{'force-update'} && -f $cachedatasetspath) {
 		my ($dev, $ino, $mode, $nlink, $uid, $gid, $rdev, $size, $atime, $mtime, $ctime, $blksize, $blocks) = stat($cachedatasetspath);
 
-		if ((time() - $mtime) <= $cacheTTL) {
+		if ((time() - $mtime) <= $cacheTTL && $mtime <= time()) {
 			if ($args{'debug'}) { print "DEBUG: dataset cache not expired (" . (time() - $mtime) . " seconds old with TTL of $cacheTTL): pulling dataset list from cache.\n"; }
 			open FH, "< $cachedatasetspath";
 			@cachedatasets = <FH>;
