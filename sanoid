@@ -393,8 +393,7 @@ sub prune_snapshots {
 
 				if ((scalar @prunesnaps) > 0) {
 					# print "found some snaps to prune!\n"
-					if (checklock('sanoid_pruning')) {
-						writelock('sanoid_pruning');
+					if (checklock('sanoid_pruning') && writelock('sanoid_pruning')) {
 						foreach my $snap( @prunesnaps ){
 							my $dataset = (split '@', $snap)[0];
 							my $snapname = (split '@', $snap)[1];
@@ -897,8 +896,7 @@ sub getsnaps {
 	my ($dev, $ino, $mode, $nlink, $uid, $gid, $rdev, $size, $atime, $mtime, $ctime, $blksize, $blocks) = stat($cache);
 
 	if ( $forcecacheupdate || ! -f $cache || (time() - $mtime) > $cacheTTL ) {
-		if (checklock('sanoid_cacheupdate')) {
-			writelock('sanoid_cacheupdate');
+		if (checklock('sanoid_cacheupdate') && writelock('sanoid_cacheupdate')) {
 			if ($args{'verbose'}) {
 				if ($forcecacheupdate) {
 					print "INFO: cache forcibly expired - updating from zfs list.\n";
@@ -923,10 +921,10 @@ sub getsnaps {
 				close FH;
 			}
 
-			open FH, "> $cache.tmp" or die "Could not write to $cache.tmp!\n";
+			open FH, "> $cache.$$.tmp" or die "Could not write to $cache.$$.tmp!\n";
 			print FH @rawsnaps;
 			close FH;
-			rename("$cache.tmp", "$cache") or die "Could not rename to $cache!\n";
+			rename("$cache.$$.tmp", "$cache") or die "Could not rename to $cache!\n";
 			removelock('sanoid_cacheupdate');
 		} else {
 			if ($args{'verbose'}) { print "INFO: deferring cache update - valid cache update lock held by another sanoid process.\n"; }
@@ -1156,8 +1154,7 @@ sub init {
 
 	# update dataset cache if it was unused
 	if (! @cachedatasets) {
-		if (checklock('sanoid_cachedatasetupdate')) {
-			writelock('sanoid_cachedatasetupdate');
+		if (checklock('sanoid_cachedatasetupdate') && writelock('sanoid_cachedatasetupdate')) {
 			if ($args{'verbose'}) {
 				if ($args{'force-update'}) {
 					print "INFO: dataset cache forcibly expired - updating from zfs list.\n";
@@ -1165,10 +1162,10 @@ sub init {
 					print "INFO: dataset cache expired - updating from zfs list.\n";
 				}
 			}
-			open FH, "> $cachedatasetspath.tmp" or die "Could not write to $cachedatasetspath.tmp!\n";
+			open FH, "> $cachedatasetspath.$$.tmp" or die "Could not write to $cachedatasetspath.$$.tmp!\n";
 			print FH @updatedatasets;
 			close FH;
-			rename("$cachedatasetspath.tmp", "$cachedatasetspath") or die "Could not rename to $cachedatasetspath!\n";
+			rename("$cachedatasetspath.$$.tmp", "$cachedatasetspath") or die "Could not rename to $cachedatasetspath!\n";
 			removelock('sanoid_cachedatasetupdate');
 		} else {
 			if ($args{'verbose'}) { print "INFO: deferring dataset cache update - valid cache update lock held by another sanoid process.\n"; }
@@ -1665,13 +1662,15 @@ sub writelock {
 	#
 	# write a lockfile to $run_dir/$lockname.lock with first line
 	# being my pid and second line being my mutex.
+	#
+	# return 1 if we now hold the lock, 0 if another process holds it.
 
 	my $lockname = shift;
 	my $lockfile = "$run_dir/$lockname.lock";
 
-	# die honorably rather than overwriting a valid, existing lock
+	# never overwrite a valid, existing lock: tell the caller it lost
 	if (! checklock($lockname)) {
-		die "ERROR: Valid lock already exists - I refuse to overwrite it. Committing seppuku now.\n";
+		return 0;
 	}
 
 	my $pid = $$;
@@ -1683,10 +1682,31 @@ sub writelock {
 	my $mutex = pop(@processlist);
 	chomp $mutex;
 
-	open FH, "> $lockfile";
-	print FH "$pid\n";
-	print FH "$mutex\n";
-	close FH;
+	# write the complete lock under a private name, then link() it into place.
+	# link() fails if the lock already exists, so exactly one process wins, and
+	# no other process can ever read a half-written lock.
+	my $tmplock = "$lockfile.$$";
+	open FH, "> $tmplock" or die "ERROR: unable to write $tmplock\n";
+	# a failed or short write (a full disk) must never become the lock
+	my $written = print FH "$pid\n$mutex\n";
+	my $writeerror = $written ? '' : "$!";
+	if (! close FH) { $writeerror ||= "$!"; $written = 0; }
+	if (! $written) {
+		unlink $tmplock;
+		die "ERROR: unable to write $tmplock: $writeerror\n";
+	}
+	if (link($tmplock, $lockfile)) {
+		unlink $tmplock;
+		return 1;
+	}
+
+	# only "the lock exists" means that another process won; anything else
+	# (no permission, a filesystem without hard links) is a real error
+	my $lockexists = $!{EEXIST};
+	my $error = "$!";
+	unlink $tmplock;
+	if ($lockexists) { return 0; }
+	die "ERROR: unable to create $lockfile: $error\n";
 }
 
 #######################################################################################################################3
@@ -1759,7 +1779,11 @@ sub removecachedsnapshots {
 		$unlocked = checklock('sanoid_cacheupdate');
 	}
 
-	writelock('sanoid_cacheupdate');
+	# another process may have taken the lock since the check: wait and try again
+	while (! writelock('sanoid_cacheupdate')) {
+		if ($args{'verbose'}) { print "INFO: waiting for cache update lock held by another sanoid process.\n"; }
+		sleep(10);
+	}
 
 	if ($args{'verbose'}) {
 		print "INFO: removing destroyed snapshots from cache.\n";
@@ -1768,7 +1792,7 @@ sub removecachedsnapshots {
 	my @rawsnaps = <FH>;
 	close FH;
 
-	open FH, "> $cache.tmp" or die "Could not write to $cache.tmp!\n";
+	open FH, "> $cache.$$.tmp" or die "Could not write to $cache.$$.tmp!\n";
 	foreach my $snapline ( @rawsnaps ) {
 		my @columns = split("\t", $snapline);
 		my $snap = $columns[0];
@@ -1778,9 +1802,9 @@ sub removecachedsnapshots {
 
 	# preserve mtime of cache for expire check
 	my ($dev, $ino, $mode, $nlink, $uid, $gid, $rdev, $size, $atime, $mtime, $ctime, $blksize, $blocks) = stat($cache);
-	utime($atime, $mtime, "$cache.tmp");
+	utime($atime, $mtime, "$cache.$$.tmp");
 
-	rename("$cache.tmp", "$cache") or die "Could not rename to $cache!\n";
+	rename("$cache.$$.tmp", "$cache") or die "Could not rename to $cache!\n";
 
 	removelock('sanoid_cacheupdate');
 	%snaps = getsnaps(\%config,$cacheTTL,0);
@@ -1807,15 +1831,19 @@ sub addcachedsnapshots {
 		$unlocked = checklock('sanoid_cacheupdate');
 	}
 
-	writelock('sanoid_cacheupdate');
+	# another process may have taken the lock since the check: wait and try again
+	while (! writelock('sanoid_cacheupdate')) {
+		if ($args{'verbose'}) { print "INFO: waiting for cache update lock held by another sanoid process.\n"; }
+		sleep(10);
+	}
 
 	if ($args{'verbose'}) {
 		print "INFO: adding taken snapshots to cache.\n";
 	}
 
-	copy($cache, "$cache.tmp") or die "Could not copy to $cache.tmp!\n";
+	copy($cache, "$cache.$$.tmp") or die "Could not copy to $cache.$$.tmp!\n";
 
-	open my $fh, ">> $cache.tmp" or die "Could not write to $cache.tmp!\n";
+	open my $fh, ">> $cache.$$.tmp" or die "Could not write to $cache.$$.tmp!\n";
 	while((my $snap, my $details) = each(%taken)) {
 		my @parts = split("@", $snap, 2);
 
@@ -1837,9 +1865,9 @@ sub addcachedsnapshots {
 
 	# preserve mtime of cache for expire check
 	my ($dev, $ino, $mode, $nlink, $uid, $gid, $rdev, $size, $atime, $mtime, $ctime, $blksize, $blocks) = stat($cache);
-	utime($atime, $mtime, "$cache.tmp");
+	utime($atime, $mtime, "$cache.$$.tmp");
 
-	rename("$cache.tmp", "$cache") or die "Could not rename to $cache!\n";
+	rename("$cache.$$.tmp", "$cache") or die "Could not rename to $cache!\n";
 
 	removelock('sanoid_cacheupdate');
 }
